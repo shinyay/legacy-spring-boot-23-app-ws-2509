@@ -1,0 +1,165 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+
+name: techbookstore
+metadata:
+  template: techbookstore-modernization@0.0.1-beta
+  description: 'Azure デプロイメント用の azd プロジェクト設定'
+
+# サービス定義
+services:
+  backend:
+    project: ../backend
+    language: java
+    host: containerapp
+    docker:
+      path: ../backend/Dockerfile
+      context: ../backend
+    env:
+      SPRING_PROFILES_ACTIVE: ${AZURE_ENV_NAME}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      KEY_VAULT_URI: ${KEY_VAULT_URI}
+      APPLICATIONINSIGHTS_CONNECTION_STRING: ${APPLICATIONINSIGHTS_CONNECTION_STRING}
+
+  frontend:
+    project: ../frontend
+    language: js
+    host: containerapp
+    docker:
+      path: ../frontend/Dockerfile
+      context: ../frontend
+    env:
+      REACT_APP_API_BASE_URL: ${BACKEND_URL}
+      REACT_APP_ENV: ${AZURE_ENV_NAME}
+
+# インフラ設定
+infra:
+  provider: bicep
+  path: ../BICEP-TEMPLATES
+
+# 環境設定
+environments:
+  dev:
+    dotenv: .env.dev
+  staging:
+    dotenv: .env.staging
+  prod:
+    dotenv: .env.prod
+
+# ワークフロー設定
+workflows:
+  up:
+    steps:
+      - azd: provision
+      - azd: deploy
+      - azd: test
+
+  provision:
+    steps:
+      - azd: provision
+      
+  deploy:
+    steps:
+      - azd: deploy
+      
+  down:
+    steps:
+      - azd: down
+
+# フック設定
+hooks:
+  preprovision:
+    shell: sh
+    run: |
+      echo "🚀 Starting infrastructure provisioning..."
+      echo "Environment: ${AZURE_ENV_NAME}"
+      echo "Location: ${AZURE_LOCATION}"
+  
+  postprovision:
+    shell: sh
+    run: |
+      echo "✅ Infrastructure provisioned successfully"
+      
+      # Key Vaultにシークレットを設定
+      echo "🔑 Setting up Key Vault secrets..."
+      az keyvault secret set --vault-name ${KEY_VAULT_NAME} --name "DatabasePassword" --value "${DATABASE_PASSWORD}"
+      if [ $? -ne 0 ]; then
+        echo "❌ Failed to set DatabasePassword secret in Key Vault"
+        exit 1
+      fi
+      az keyvault secret set --vault-name ${KEY_VAULT_NAME} --name "JwtSecret" --value "${JWT_SECRET}"
+      if [ $? -ne 0 ]; then
+        echo "❌ Failed to set JwtSecret secret in Key Vault"
+        exit 1
+      fi
+      az keyvault secret set --vault-name ${KEY_VAULT_NAME} --name "RedisConnectionString" --value "${REDIS_CONNECTION_STRING}"
+      if [ $? -ne 0 ]; then
+        echo "❌ Failed to set RedisConnectionString secret in Key Vault"
+        exit 1
+      fi
+      
+      # Application Insights設定
+      echo "📊 Configuring Application Insights..."
+      export APPLICATIONINSIGHTS_CONNECTION_STRING=$(az monitor app-insights component show --app ${AZURE_ENV_NAME}-appinsights --resource-group ${AZURE_RESOURCE_GROUP_NAME} --query connectionString -o tsv)
+
+  predeploy:
+    shell: sh
+    run: |
+      echo "🔨 Building application images..."
+      
+      # Backend のビルドとテスト
+      echo "Building backend..."
+      cd backend
+      if [ -f "pom.xml" ]; then
+        mvn clean package -DskipTests=false
+        if [ $? -ne 0 ]; then
+          echo "❌ Backend build failed"
+          exit 1
+        fi
+      fi
+      cd ..
+      
+      # Frontend のビルドとテスト
+      echo "Building frontend..."
+      cd frontend
+      if [ -f "package.json" ]; then
+        npm ci
+        npm run build
+        npm test -- --coverage --watchAll=false
+        if [ $? -ne 0 ]; then
+          echo "❌ Frontend build failed"
+          exit 1
+        fi
+      fi
+      cd ..
+
+  postdeploy:
+    shell: sh
+    run: |
+      echo "🧪 Running post-deployment verification..."
+      
+      # アプリケーションのURLを取得
+      FRONTEND_URL=$(azd env get-values | grep FRONTEND_URL | cut -d'=' -f2 | tr -d '"')
+      BACKEND_URL=$(azd env get-values | grep BACKEND_URL | cut -d'=' -f2 | tr -d '"')
+      
+      echo "Frontend URL: $FRONTEND_URL"
+      echo "Backend URL: $BACKEND_URL"
+      
+      # 基本的なヘルスチェック
+      if [ -n "$BACKEND_URL" ]; then
+        echo "Checking backend health..."
+        curl -f "$BACKEND_URL/actuator/health" || echo "⚠️ Backend health check failed"
+      fi
+      
+      if [ -n "$FRONTEND_URL" ]; then
+        echo "Checking frontend..."
+        curl -f "$FRONTEND_URL" > /dev/null || echo "⚠️ Frontend check failed"
+      fi
+      
+      # スモークテストの実行
+      if [ -f "scripts/smoke-tests.sh" ]; then
+        echo "Running smoke tests..."
+        bash scripts/smoke-tests.sh "$FRONTEND_URL"
+      fi
+      
+      echo "✅ Deployment verification completed"
